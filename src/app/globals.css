@@ -1,0 +1,89 @@
+@import "tailwindcss";
+
+@theme inline {
+  /* Modern Outdoor Premium — Core Palette (PRD §11) */
+  --color-forest-green: #173d32;
+  --color-forest-hover: #123128;
+  --color-deep-green: #102a24;
+  --color-moss-green: #6c8766;
+  --color-moss-dark: #455c40;
+  --color-warm-cream: #f5f2e9;
+  --color-cream-subtle: #faf8f3;
+  --color-sand-beige: #d9c9a8;
+  --color-sand-light: #ebe2ce;
+  --color-stone-border: #dfd4bd;
+  --color-charcoal: #252a27;
+  --color-charcoal-muted: #525c56;
+  --color-white: #ffffff;
+
+  /* Semantic States (WCAG AA contrast against surface backgrounds) */
+  --color-success: #1b5742;
+  --color-success-bg: #e7f3ee;
+  --color-success-border: #b6dacb;
+
+  --color-warning: #875007;
+  --color-warning-bg: #fdf4e3;
+  --color-warning-border: #e8cb96;
+
+  --color-danger: #9f2922;
+  --color-danger-hover: #83201b;
+  --color-danger-bg: #fbeceb;
+  --color-danger-border: #eabbb8;
+
+  --color-info: #1d4d5e;
+  --color-info-bg: #e9f2f5;
+  --color-info-border: #bad3dc;
+
+  --color-muted: #525c56;
+  --color-muted-bg: #ede8dc;
+
+  /* Typography */
+  --font-body: var(--font-inter), ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-sans: var(--font-body);
+  --font-heading: var(--font-plus-jakarta-sans), ui-sans-serif, system-ui, sans-serif;
+
+  /* Editorial Shadows */
+  --shadow-editorial: 0 1px 2px rgb(16 42 36 / 0.04), 0 10px 28px -14px rgb(16 42 36 / 0.09);
+  --shadow-editorial-lg: 0 4px 14px rgb(16 42 36 / 0.06), 0 24px 44px -18px rgb(16 42 36 / 0.16);
+}
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    color-scheme: light;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    html {
+      scroll-behavior: auto;
+    }
+  }
+
+  body {
+    background-color: var(--color-warm-cream);
+    color: var(--color-charcoal);
+    font-family: var(--font-body);
+    line-height: 1.6;
+    text-rendering: optimizeLegibility;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4,
+  h5,
+  h6 {
+    font-family: var(--font-heading);
+    letter-spacing: -0.02em;
+  }
+
+  ::selection {
+    background-color: var(--color-forest-green);
+    color: var(--color-warm-cream);
+  }
+
+  :where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
+    outline: 2px solid var(--color-forest-green);
+    outline-offset: 2px;
+  }
+}

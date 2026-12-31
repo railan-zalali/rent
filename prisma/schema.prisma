@@ -1,0 +1,747 @@
+// ============================================================================
+// CAHAYA OUTDOOR — PRISMA SCHEMA AWAL (DRAFT FASE 2)
+// ============================================================================
+// Status dokumen : DRAFT ARSITEKTUR (Fase 2 — belum dieksekusi migrasi).
+// Database target: PostgreSQL (vendor-neutral, siap untuk deployment serverless
+//                  seperti Vercel + Supabase/Neon/PostgreSQL terkelola).
+//
+// CATATAN KONFIGURASI KONEKSI SERVERLESS POSTGRESQL:
+// 1. `DATABASE_URL` : Connection string ter-pool (mis. PgBouncer transaction
+//                     mode) untuk runtime serverless agar tidak kehabisan batas
+//                     koneksi PostgreSQL.
+// 2. `DIRECT_URL`   : Connection string langsung (non-pooled / session) khusus
+//                     untuk perintah migrasi (`prisma migrate deploy` / dev).
+// 3. Verifikasi versi Prisma di Fase 4 (Foundation):
+//    - Pada Prisma 5/6, `url` dan `directUrl` didefinisikan di blok `datasource`.
+//    - Jika Fase 4 memilih Prisma 7+, konfigurasi koneksi dipindahkan ke
+//      `prisma.config.ts` dengan driver adapter PostgreSQL resmi.
+//    - Versi final Prisma dan sintaks blok `datasource` WAJIB diverifikasi
+//      terhadap package yang benar-benar terpasang pada Fase 4.
+//
+// CATATAN INVARIANT SQL TAMBAHAN (WAJIB DITAMBAHKAN DI MIGRASI SQL FASE 4):
+// Prisma schema belum mengekspresikan CHECK constraint atau partial index secara
+// penuh; migrasi SQL Fase 4 wajib menambahkan:
+// - CHECK (hold_duration_minutes > 0 AND turnaround_buffer_minutes >= 0) pada `store_settings`
+// - CHECK (rental_end > rental_start) pada `bookings`
+// - CHECK (rental_periods >= 1) pada `bookings`
+// - CHECK (rentable_stock >= 0 AND maintenance_stock >= 0 AND quarantined_stock >= 0)
+//   AND CHECK (maintenance_stock + quarantined_stock <= rentable_stock) pada `products`
+// - CHECK (price_per_period >= 0 AND deposit_amount >= 0) pada `products`
+// - CHECK (quantity >= 1 AND returned_quantity >= 0 AND lost_quantity >= 0
+//   AND returned_quantity + lost_quantity <= quantity) pada `booking_items`
+// - Partial index pada `bookings` untuk query overlap status aktif:
+//   CREATE INDEX idx_bookings_active_overlap
+//   ON bookings (rental_start, rental_end)
+//   WHERE status IN ('PENDING', 'CONFIRMED', 'PREPARING', 'RENTED');
+// ============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+// ============================================================================
+// ENUMS — STATUS DOMAIN TERPISAH (PRD §8) & ENUM OPERASIONAL
+// ============================================================================
+
+/// Status siklus hidup booking (terpisah dari PaymentStatus dan ReturnStatus).
+enum BookingStatus {
+  PENDING
+  CONFIRMED
+  PREPARING
+  RENTED
+  RETURNED
+  COMPLETED
+  CANCELLED
+  EXPIRED
+}
+
+/// Status pembayaran manual (terpisah dari BookingStatus dan ReturnStatus).
+/// Upload bukti transfer hanya boleh mengubah ke SUBMITTED / UNDER_REVIEW,
+/// TIDAK PERNAH otomatis ke PAID tanpa verifikasi manual Admin.
+enum PaymentStatus {
+  UNPAID
+  SUBMITTED
+  UNDER_REVIEW
+  PARTIALLY_PAID
+  PAID
+  REJECTED
+  REFUNDED
+}
+
+/// Status pengembalian dan inspeksi barang (terpisah dari BookingStatus dan PaymentStatus).
+enum ReturnStatus {
+  NOT_STARTED
+  PARTIAL
+  INSPECTION
+  COMPLETED
+  ISSUE_RECORDED
+}
+
+/// Peran pengguna dashboard internal (Auth.js + RBAC server-side).
+enum UserRole {
+  ADMIN
+  STAFF
+}
+
+/// Metode pengambilan/pengantaran perlengkapan.
+enum FulfillmentType {
+  STORE_PICKUP
+  DELIVERY_ONLY
+  DELIVERY_AND_PICKUP
+}
+
+/// Kebijakan perhitungan durasi sewa (Opsi A default: hari kalender, tetap configurable ke PERIOD_24H).
+enum RentalDurationMode {
+  PERIOD_24H
+  CALENDAR_DAY
+}
+
+/// Jenis pergerakan pada ledger inventaris.
+enum InventoryMovementType {
+  STOCK_IN
+  STOCK_OUT
+  HANDOVER_OUT
+  RETURN_TO_QUARANTINE
+  INSPECTION_RELEASE
+  MOVE_TO_MAINTENANCE
+  RELEASE_FROM_MAINTENANCE
+  DAMAGE_WRITE_OFF
+  LOST_WRITE_OFF
+  STOCK_ADJUSTMENT
+}
+
+/// Tujuan transaksi pembayaran agar pendapatan sewa, deposit, denda, dan refund terpisah jelas.
+enum PaymentPurpose {
+  RENTAL_AND_DEPOSIT
+  RENTAL_ONLY
+  DEPOSIT_ONLY
+  PENALTY_SETTLEMENT
+  DEPOSIT_REFUND
+  RENTAL_REFUND
+}
+
+/// Metode pembayaran MVP (tanpa payment gateway otomatis).
+enum PaymentMethod {
+  BANK_TRANSFER_MANUAL
+  CASH_AT_STORE
+}
+
+/// Status verifikasi manual pada masing-masing berkas bukti transfer.
+enum PaymentProofReviewStatus {
+  PENDING_REVIEW
+  UNDER_REVIEW
+  APPROVED
+  REJECTED
+}
+
+/// Kondisi fisik barang pada serah-terima keluar.
+enum ItemCondition {
+  GOOD
+  MINOR_WEAR
+  DAMAGED
+  LOST
+}
+
+/// Status inspeksi pada setiap catatan pengembalian (`ReturnRecord`).
+enum ReturnInspectionStatus {
+  PENDING_INSPECTION
+  IN_PROGRESS
+  PASSED
+  ISSUE_FOUND
+}
+
+/// Kategori aktor pada AuditLog.
+enum AuditActorType {
+  USER
+  CUSTOMER
+  SYSTEM
+}
+
+// ============================================================================
+// DOMAIN 1: AUTH, RBAC, CONFIG & AUDIT
+// ============================================================================
+
+/// Pengguna internal dashboard (ADMIN / STAFF), siap untuk integrasi Auth.js.
+model User {
+  id            String    @id @default(cuid())
+  name          String
+  email         String    @unique
+  emailVerified DateTime? @map("email_verified") @db.Timestamptz(6)
+  passwordHash  String?   @map("password_hash")
+  image         String?
+  role          UserRole  @default(STAFF)
+  isActive      Boolean   @default(true) @map("is_active")
+  lastLoginAt   DateTime? @map("last_login_at") @db.Timestamptz(6)
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt     DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  // Relasi Auth.js Adapter
+  accounts Account[]
+  sessions Session[]
+
+  // Relasi Domain Operasional & Audit
+  inventoryMovements    InventoryMovement[]
+  verifiedPayments      Payment[]
+  reviewedPaymentProofs PaymentProof[]
+  handovers             Handover[]
+  processedReturns      ReturnRecord[]      @relation("ReturnProcessedBy")
+  inspectedReturns      ReturnRecord[]      @relation("ReturnInspectedBy")
+  auditLogs             AuditLog[]
+  updatedSettings       StoreSetting[]
+
+  @@index([role, isActive])
+  @@map("users")
+}
+
+/// Tabel dukungan Auth.js untuk provider OAuth/external (opsional pada Fase 4).
+model Account {
+  id                String   @id @default(cuid())
+  userId            String   @map("user_id")
+  type              String
+  provider          String
+  providerAccountId String   @map("provider_account_id")
+  refreshToken      String?  @map("refresh_token") @db.Text
+  accessToken       String?  @map("access_token") @db.Text
+  expiresAt         Int?     @map("expires_at")
+  tokenType         String?  @map("token_type")
+  scope             String?
+  idToken           String?  @map("id_token") @db.Text
+  sessionState      String?  @map("session_state")
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt         DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+  @@index([userId])
+  @@map("accounts")
+}
+
+/// Tabel sesi Auth.js (dipakai bila strategi database session dipilih pada Fase 4).
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique @map("session_token")
+  userId       String   @map("user_id")
+  expires      DateTime @db.Timestamptz(6)
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt    DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("sessions")
+}
+
+/// Tabel token verifikasi Auth.js.
+model VerificationToken {
+  identifier String
+  token      String
+  expires    DateTime @db.Timestamptz(6)
+
+  @@unique([identifier, token])
+  @@map("verification_tokens")
+}
+
+/// Konfigurasi bisnis singleton (id = "default").
+/// Default Opsi A terkonfirmasi pemilik: CALENDAR_DAY, hold 24 jam (1440 menit),
+/// turnaround buffer 0 menit, deposit opsional (nonaktif default), DP & lunas boleh konfirmasi.
+/// PENTING: Seluruh field nullable (termasuk tarif denda, rekening, WA, alamat, jam operasional)
+/// adalah PLACEHOLDER hingga data resmi dikonfirmasi pemilik (PRD §12 / BQ-10).
+model StoreSetting {
+  id                              String             @id @default("default")
+  brandName                       String             @default("Cahaya Outdoor") @map("brand_name")
+  businessTimezone                String             @default("Asia/Jakarta") @map("business_timezone")
+  rentalDurationMode              RentalDurationMode @default(CALENDAR_DAY) @map("rental_duration_mode")
+  holdDurationMinutes             Int                @default(1440) @map("hold_duration_minutes")
+  turnaroundBufferMinutes         Int                @default(0) @map("turnaround_buffer_minutes")
+  depositEnabled                  Boolean            @default(false) @map("deposit_enabled")
+  allowPartialPaymentConfirmation Boolean            @default(true) @map("allow_partial_payment_confirmation")
+  requireFullPaymentForHandover   Boolean            @default(false) @map("require_full_payment_for_handover")
+  gracePeriodMinutes              Int?               @map("grace_period_minutes")
+  lateFeePerPeriod                BigInt?            @map("late_fee_per_period")
+  privacyRetentionDays            Int?               @map("privacy_retention_days")
+  whatsappNumber                  String?            @map("whatsapp_number")
+  storeAddress                    String?            @map("store_address") @db.Text
+  mapsUrl                         String?            @map("maps_url")
+  instagramUrl                    String?            @map("instagram_url")
+  operatingHoursJson              Json?              @map("operating_hours_json")
+  bankAccountsJson                Json?              @map("bank_accounts_json")
+  lateFeePolicyNote               String?            @map("late_fee_policy_note") @db.Text
+  cancellationPolicyNote          String?            @map("cancellation_policy_note") @db.Text
+  depositPolicyNote               String?            @map("deposit_policy_note") @db.Text
+  isStorefrontPublished           Boolean            @default(false) @map("is_storefront_published")
+  updatedById                     String?            @map("updated_by_id")
+  createdAt                       DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt                       DateTime           @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  updatedByUser User? @relation(fields: [updatedById], references: [id], onDelete: SetNull)
+
+  @@map("store_settings")
+}
+
+/// Jejak audit immutable untuk setiap perubahan status, harga manual, pembayaran, dan stok (FR-15).
+/// Data `beforeData` dan `afterData` wajib disanitasi dari secret, passwordHash, dan token mentah.
+model AuditLog {
+  id          String         @id @default(cuid())
+  actorUserId String?        @map("actor_user_id")
+  actorType   AuditActorType @map("actor_type")
+  actorRole   String?        @map("actor_role")
+  entityType  String         @map("entity_type")
+  entityId    String         @map("entity_id")
+  action      String
+  beforeData  Json?          @map("before_data")
+  afterData   Json?          @map("after_data")
+  reason      String?        @db.Text
+  ipHash      String?        @map("ip_hash")
+  requestId   String?        @map("request_id")
+  userAgent   String?        @map("user_agent")
+  createdAt   DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  actorUser User? @relation(fields: [actorUserId], references: [id], onDelete: SetNull)
+
+  @@index([entityType, entityId, createdAt(sort: Desc)])
+  @@index([actorUserId, createdAt(sort: Desc)])
+  @@index([action, createdAt(sort: Desc)])
+  @@index([createdAt(sort: Desc)])
+  @@map("audit_logs")
+}
+
+// ============================================================================
+// DOMAIN 2: KATALOG & INVENTARIS
+// ============================================================================
+
+model Category {
+  id          String   @id @default(cuid())
+  name        String
+  slug        String   @unique
+  description String?  @db.Text
+  sortOrder   Int      @default(0) @map("sort_order")
+  isActive    Boolean  @default(true) @map("is_active")
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  products Product[]
+
+  @@index([isActive, sortOrder])
+  @@map("categories")
+}
+
+/// Produk perlengkapan camping.
+/// Semua nominal rupiah menggunakan BigInt (BUKAN Float/Decimal).
+/// Baris `Product` menjadi target `SELECT ... FOR UPDATE` (urut ascending `id`)
+/// pada transaksi pembuatan booking untuk mencegah race condition & deadlock.
+///
+/// Semantik stok:
+/// - `rentableStock`    : kapasitas stok layak sewa terdaftar (tidak termasuk unit hilang/rusak permanen).
+/// - `maintenanceStock` : unit dari `rentableStock` yang sedang dalam perbaikan/perawatan.
+/// - `quarantinedStock` : unit dari `rentableStock` yang baru kembali & menunggu inspeksi/ditahan.
+/// Rumus tersedia pada [start, end):
+///   MAX(0, rentableStock - boundUnits(start, end) - maintenanceStock - quarantinedStock)
+model Product {
+  id                 String   @id @default(cuid())
+  categoryId         String   @map("category_id")
+  sku                String   @unique
+  name               String
+  slug               String   @unique
+  shortDescription   String?  @map("short_description")
+  description        String?  @db.Text
+  specificationsJson Json?    @map("specifications_json")
+  pricePerPeriod     BigInt   @map("price_per_period")
+  depositAmount      BigInt   @default(0) @map("deposit_amount")
+  replacementValue   BigInt?  @map("replacement_value")
+  rentableStock      Int      @default(0) @map("rentable_stock")
+  maintenanceStock   Int      @default(0) @map("maintenance_stock")
+  quarantinedStock   Int      @default(0) @map("quarantined_stock")
+  damagedOrLostCount Int      @default(0) @map("damaged_or_lost_count")
+  isFeatured         Boolean  @default(false) @map("is_featured")
+  isActive           Boolean  @default(true) @map("is_active")
+  createdAt          DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt          DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  category           Category            @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  images             ProductImage[]
+  inventoryMovements InventoryMovement[]
+  bookingItems       BookingItem[]
+  handoverItems      HandoverItem[]
+  returnItems        ReturnItem[]
+
+  @@index([categoryId, isActive])
+  @@index([isActive, isFeatured])
+  @@index([isActive, pricePerPeriod])
+  @@map("products")
+}
+
+model ProductImage {
+  id            String   @id @default(cuid())
+  productId     String   @map("product_id")
+  storageKey    String   @map("storage_key")
+  url           String
+  altText       String   @map("alt_text")
+  isPlaceholder Boolean  @default(false) @map("is_placeholder")
+  isPrimary     Boolean  @default(false) @map("is_primary")
+  sortOrder     Int      @default(0) @map("sort_order")
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  product Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@index([productId, sortOrder])
+  @@map("product_images")
+}
+
+/// Ledger append-only seluruh mutasi stok fisik dan perpindahan pool (FR-10).
+model InventoryMovement {
+  id               String                @id @default(cuid())
+  productId        String                @map("product_id")
+  type             InventoryMovementType
+  quantity         Int
+  rentableDelta    Int                   @default(0) @map("rentable_delta")
+  maintenanceDelta Int                   @default(0) @map("maintenance_delta")
+  quarantineDelta  Int                   @default(0) @map("quarantine_delta")
+  rentableAfter    Int                   @map("rentable_after")
+  maintenanceAfter Int                   @map("maintenance_after")
+  quarantineAfter  Int                   @map("quarantine_after")
+  bookingId        String?               @map("booking_id")
+  handoverId       String?               @map("handover_id")
+  returnRecordId   String?               @map("return_record_id")
+  actorUserId      String?               @map("actor_user_id")
+  reason           String                @db.Text
+  createdAt        DateTime              @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  product      Product       @relation(fields: [productId], references: [id], onDelete: Restrict)
+  booking      Booking?      @relation(fields: [bookingId], references: [id], onDelete: SetNull)
+  handover     Handover?     @relation(fields: [handoverId], references: [id], onDelete: SetNull)
+  returnRecord ReturnRecord? @relation(fields: [returnRecordId], references: [id], onDelete: SetNull)
+  actorUser    User?         @relation(fields: [actorUserId], references: [id], onDelete: SetNull)
+
+  @@index([productId, createdAt(sort: Desc)])
+  @@index([bookingId])
+  @@index([type, createdAt(sort: Desc)])
+  @@map("inventory_movements")
+}
+
+// ============================================================================
+// DOMAIN 3: PENGANTARAN, PELANGGAN & BOOKING
+// ============================================================================
+
+/// Zona pengantaran/penjemputan dikelola admin (FR-13).
+/// Tarif dan area bersifat konfigurasi (tidak ada nilai hardcoded).
+model DeliveryZone {
+  id             String   @id @default(cuid())
+  name           String   @unique
+  slug           String   @unique
+  description    String?  @db.Text
+  deliveryFee    BigInt   @map("delivery_fee")
+  pickupFee      BigInt   @map("pickup_fee")
+  minOrderAmount BigInt   @default(0) @map("min_order_amount")
+  isActive       Boolean  @default(true) @map("is_active")
+  sortOrder      Int      @default(0) @map("sort_order")
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt      DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  bookings Booking[]
+
+  @@index([isActive, sortOrder])
+  @@map("delivery_zones")
+}
+
+/// Data pelanggan guest checkout (tanpa akun wajib pada MVP).
+/// `whatsappNumber` disimpan dalam format ter-normalisasi (E.164 tanpa tanda `+`).
+model Customer {
+  id             String   @id @default(cuid())
+  fullName       String   @map("full_name")
+  whatsappNumber String   @unique @map("whatsapp_number")
+  email          String?
+  defaultAddress String?  @map("default_address") @db.Text
+  notes          String?  @db.Text
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt      DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  bookings Booking[]
+
+  @@index([fullName])
+  @@map("customers")
+}
+
+/// Transaksi penyewaan utama.
+/// - Interval setengah-terbuka `[rentalStart, rentalEnd)` dalam `timestamptz`.
+/// - Tiga status terpisah: `status`, `paymentStatus`, `returnStatus`.
+/// - Akses publik `/booking/[kode]` memakai `bookingCode` non-guessable +
+///   `publicAccessTokenHash` (hash SHA-256 dari cryptographic random token).
+/// - Seluruh nominal `BigInt` dihitung ulang di server; deposit terpisah dari pendapatan sewa.
+model Booking {
+  id                         String             @id @default(cuid())
+  bookingCode                String             @unique @map("booking_code")
+  publicAccessTokenHash      String             @unique @map("public_access_token_hash")
+  publicAccessTokenExpiresAt DateTime?          @map("public_access_token_expires_at") @db.Timestamptz(6)
+  publicAccessTokenRotatedAt DateTime?          @map("public_access_token_rotated_at") @db.Timestamptz(6)
+
+  customerId                 String             @map("customer_id")
+  customerNameSnapshot       String             @map("customer_name_snapshot")
+  customerWhatsappSnapshot   String             @map("customer_whatsapp_snapshot")
+  customerEmailSnapshot      String?            @map("customer_email_snapshot")
+
+  status                     BookingStatus      @default(PENDING)
+  paymentStatus              PaymentStatus      @default(UNPAID) @map("payment_status")
+  returnStatus               ReturnStatus       @default(NOT_STARTED) @map("return_status")
+
+  rentalStart                DateTime           @map("rental_start") @db.Timestamptz(6)
+  rentalEnd                  DateTime           @map("rental_end") @db.Timestamptz(6)
+  rentalDurationModeSnapshot RentalDurationMode @map("rental_duration_mode_snapshot")
+  rentalPeriods              Int                @map("rental_periods")
+  holdExpiresAt              DateTime?          @map("hold_expires_at") @db.Timestamptz(6)
+  confirmedAt                DateTime?          @map("confirmed_at") @db.Timestamptz(6)
+  cancelledAt                DateTime?          @map("cancelled_at") @db.Timestamptz(6)
+  expiredAt                  DateTime?          @map("expired_at") @db.Timestamptz(6)
+  completedAt                DateTime?          @map("completed_at") @db.Timestamptz(6)
+  cancellationReason         String?            @map("cancellation_reason") @db.Text
+
+  fulfillmentType            FulfillmentType    @map("fulfillment_type")
+  deliveryZoneId             String?            @map("delivery_zone_id")
+  deliveryZoneNameSnapshot   String?            @map("delivery_zone_name_snapshot")
+  deliveryAddress            String?            @map("delivery_address") @db.Text
+  deliveryNotes              String?            @map("delivery_notes") @db.Text
+
+  // Snapshot Finansial dalam Rupiah (BigInt). Deposit DIPISAH dari pendapatan sewa.
+  itemsSubtotal              BigInt             @map("items_subtotal")
+  deliveryFee                BigInt             @default(0) @map("delivery_fee")
+  pickupFee                  BigInt             @default(0) @map("pickup_fee")
+  otherApprovedFees          BigInt             @default(0) @map("other_approved_fees")
+  discountAmount             BigInt             @default(0) @map("discount_amount")
+  rentalTotalAmount          BigInt             @map("rental_total_amount")
+  depositTotalAmount         BigInt             @default(0) @map("deposit_total_amount")
+  grandTotalDue              BigInt             @map("grand_total_due")
+  paidAmount                 BigInt             @default(0) @map("paid_amount")
+  depositRefundedAmount      BigInt             @default(0) @map("deposit_refunded_amount")
+  depositDeductedAmount      BigInt             @default(0) @map("deposit_deducted_amount")
+
+  customerNotes              String?            @map("customer_notes") @db.Text
+  internalNotes              String?            @map("internal_notes") @db.Text
+  createdAt                  DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt                  DateTime           @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  customer           Customer            @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  deliveryZone       DeliveryZone?       @relation(fields: [deliveryZoneId], references: [id], onDelete: SetNull)
+  items              BookingItem[]
+  payments           Payment[]
+  paymentProofs      PaymentProof[]
+  handovers          Handover[]
+  returnRecords      ReturnRecord[]
+  inventoryMovements InventoryMovement[]
+
+  // Indeks komposit strategis:
+  // 1. Overlap availability query: [rentalStart, rentalEnd) pada status aktif
+  @@index([status, rentalStart, rentalEnd])
+  // 2. Idempotent expiry job: PENDING dengan holdExpiresAt <= NOW()
+  @@index([status, holdExpiresAt])
+  // 3. Antrean review pembayaran & operasional admin
+  @@index([paymentStatus, createdAt(sort: Desc)])
+  @@index([returnStatus, rentalEnd])
+  @@index([customerId, createdAt(sort: Desc)])
+  @@index([createdAt(sort: Desc)])
+  @@map("bookings")
+}
+
+/// Snapshot item sewa per booking (harga/deposit tidak terpengaruh pembaruan katalog).
+model BookingItem {
+  id                  String   @id @default(cuid())
+  bookingId           String   @map("booking_id")
+  productId           String   @map("product_id")
+  productSkuSnapshot  String   @map("product_sku_snapshot")
+  productNameSnapshot String   @map("product_name_snapshot")
+  unitPricePerPeriod  BigInt   @map("unit_price_per_period")
+  unitDepositAmount   BigInt   @default(0) @map("unit_deposit_amount")
+  quantity            Int
+  returnedQuantity    Int      @default(0) @map("returned_quantity")
+  lostQuantity        Int      @default(0) @map("lost_quantity")
+  lineSubtotal        BigInt   @map("line_subtotal")
+  lineDepositTotal    BigInt   @default(0) @map("line_deposit_total")
+  createdAt           DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt           DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  booking       Booking        @relation(fields: [bookingId], references: [id], onDelete: Restrict)
+  product       Product        @relation(fields: [productId], references: [id], onDelete: Restrict)
+  handoverItems HandoverItem[]
+  returnItems   ReturnItem[]
+
+  @@unique([bookingId, productId])
+  @@index([productId, bookingId])
+  @@map("booking_items")
+}
+
+// ============================================================================
+// DOMAIN 4: PEMBAYARAN MANUAL & BUKTI TRANSFER
+// ============================================================================
+
+/// Catatan pembayaran manual (DP, pelunasan, penyelesaian denda, atau refund).
+model Payment {
+  id                String         @id @default(cuid())
+  bookingId         String         @map("booking_id")
+  paymentCode       String         @unique @map("payment_code")
+  purpose           PaymentPurpose @default(RENTAL_AND_DEPOSIT)
+  method            PaymentMethod  @default(BANK_TRANSFER_MANUAL)
+  status            PaymentStatus  @default(UNPAID)
+  expectedAmount    BigInt         @map("expected_amount")
+  claimedAmount     BigInt?        @map("claimed_amount")
+  verifiedAmount    BigInt?        @map("verified_amount")
+  senderBankName    String?        @map("sender_bank_name")
+  senderAccountName String?        @map("sender_account_name")
+  transferDate      DateTime?      @map("transfer_date") @db.Timestamptz(6)
+  verifiedByUserId  String?        @map("verified_by_user_id")
+  verifiedAt        DateTime?      @map("verified_at") @db.Timestamptz(6)
+  rejectionReason   String?        @map("rejection_reason") @db.Text
+  adminNotes        String?        @map("admin_notes") @db.Text
+  createdAt         DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt         DateTime       @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  booking        Booking        @relation(fields: [bookingId], references: [id], onDelete: Restrict)
+  verifiedByUser User?          @relation(fields: [verifiedByUserId], references: [id], onDelete: SetNull)
+  proofs         PaymentProof[]
+
+  @@index([bookingId, createdAt(sort: Desc)])
+  @@index([status, createdAt(sort: Desc)])
+  @@map("payments")
+}
+
+/// Berkas bukti transfer manual di object storage privat (FR-08, FR-09).
+/// Nama file diacak di server; ekstensi dan MIME berasal dari validasi magic-bytes server.
+/// Mengunggah bukti TIDAK pernah otomatis mengubah status pembayaran menjadi PAID.
+model PaymentProof {
+  id                 String                   @id @default(cuid())
+  paymentId          String                   @map("payment_id")
+  bookingId          String                   @map("booking_id")
+  storageProvider    String                   @default("object_storage") @map("storage_provider")
+  storageKey         String                   @unique @map("storage_key")
+  randomizedFileName String                   @map("randomized_file_name")
+  validatedMimeType  String                   @map("validated_mime_type")
+  validatedExtension String                   @map("validated_extension")
+  fileSizeBytes      Int                      @map("file_size_bytes")
+  sha256Checksum     String?                  @map("sha256_checksum")
+  reviewStatus       PaymentProofReviewStatus @default(PENDING_REVIEW) @map("review_status")
+  reviewedByUserId   String?                  @map("reviewed_by_user_id")
+  reviewedAt         DateTime?                @map("reviewed_at") @db.Timestamptz(6)
+  reviewNotes        String?                  @map("review_notes") @db.Text
+  uploadedAt         DateTime                 @default(now()) @map("uploaded_at") @db.Timestamptz(6)
+
+  payment        Payment @relation(fields: [paymentId], references: [id], onDelete: Restrict)
+  booking        Booking @relation(fields: [bookingId], references: [id], onDelete: Restrict)
+  reviewedByUser User?   @relation(fields: [reviewedByUserId], references: [id], onDelete: SetNull)
+
+  @@index([paymentId, uploadedAt(sort: Desc)])
+  @@index([bookingId, uploadedAt(sort: Desc)])
+  @@index([reviewStatus, uploadedAt(sort: Desc)])
+  @@map("payment_proofs")
+}
+
+// ============================================================================
+// DOMAIN 5: OPERASIONAL SERAH-TERIMA & PENGEMBALIAN
+// ============================================================================
+
+/// Pencatatan serah-terima barang keluar ke penyewa (FR-11).
+/// `identityVerified` mencatat hasil cek KTP/SIM fisik tanpa menyimpan foto/scan KTP.
+model Handover {
+  id                    String   @id @default(cuid())
+  bookingId             String   @map("booking_id")
+  handedOverByUserId    String   @map("handed_over_by_user_id")
+  recipientName         String   @map("recipient_name")
+  identityVerified      Boolean  @default(false) @map("identity_verified")
+  recipientIdentityNote String?  @map("recipient_identity_note")
+  handedOverAt          DateTime @map("handed_over_at") @db.Timestamptz(6)
+  notes                 String?  @db.Text
+  createdAt             DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt             DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  booking            Booking             @relation(fields: [bookingId], references: [id], onDelete: Restrict)
+  handedOverByUser   User                @relation(fields: [handedOverByUserId], references: [id], onDelete: Restrict)
+  items              HandoverItem[]
+  inventoryMovements InventoryMovement[]
+
+  @@index([bookingId, handedOverAt])
+  @@index([handedOverByUserId])
+  @@map("handovers")
+}
+
+/// Detail checklist item keluar pada serah-terima.
+model HandoverItem {
+  id                 String        @id @default(cuid())
+  handoverId         String        @map("handover_id")
+  bookingItemId      String        @map("booking_item_id")
+  productId          String        @map("product_id")
+  quantityHandedOver Int           @map("quantity_handed_over")
+  initialCondition   ItemCondition @default(GOOD) @map("initial_condition")
+  checklistJson      Json?         @map("checklist_json")
+  notes              String?       @db.Text
+  createdAt          DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  handover    Handover    @relation(fields: [handoverId], references: [id], onDelete: Cascade)
+  bookingItem BookingItem @relation(fields: [bookingItemId], references: [id], onDelete: Restrict)
+  product     Product     @relation(fields: [productId], references: [id], onDelete: Restrict)
+
+  @@index([handoverId])
+  @@index([bookingItemId])
+  @@map("handover_items")
+}
+
+/// Pencatatan pengembalian barang, inspeksi, keterlambatan, dan potongan deposit (FR-12).
+model ReturnRecord {
+  id                     String                 @id @default(cuid())
+  bookingId              String                 @map("booking_id")
+  processedByUserId      String                 @map("processed_by_user_id")
+  returnedAt             DateTime               @map("returned_at") @db.Timestamptz(6)
+  inspectionStatus       ReturnInspectionStatus @default(PENDING_INSPECTION) @map("inspection_status")
+  inspectedByUserId      String?                @map("inspected_by_user_id")
+  inspectedAt            DateTime?              @map("inspected_at") @db.Timestamptz(6)
+  lateMinutes            Int                    @default(0) @map("late_minutes")
+  lateFeeAmount          BigInt                 @default(0) @map("late_fee_amount")
+  damageFeeAmount        BigInt                 @default(0) @map("damage_fee_amount")
+  lossFeeAmount          BigInt                 @default(0) @map("loss_fee_amount")
+  totalPenaltyAmount     BigInt                 @default(0) @map("total_penalty_amount")
+  depositDeductionAmount BigInt                 @default(0) @map("deposit_deduction_amount")
+  depositRefundAmount    BigInt                 @default(0) @map("deposit_refund_amount")
+  additionalChargeAmount BigInt                 @default(0) @map("additional_charge_amount")
+  notes                  String?                @db.Text
+  createdAt              DateTime               @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt              DateTime               @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  booking            Booking             @relation(fields: [bookingId], references: [id], onDelete: Restrict)
+  processedByUser    User                @relation("ReturnProcessedBy", fields: [processedByUserId], references: [id], onDelete: Restrict)
+  inspectedByUser    User?               @relation("ReturnInspectedBy", fields: [inspectedByUserId], references: [id], onDelete: SetNull)
+  items              ReturnItem[]
+  inventoryMovements InventoryMovement[]
+
+  @@index([bookingId, returnedAt(sort: Desc)])
+  @@index([inspectionStatus, returnedAt])
+  @@map("return_records")
+}
+
+/// Rincian kondisi per item saat pengembalian & hasil inspeksi.
+/// Barang rusak/hilang/perlu inspeksi TIDAK otomatis menambah stok layak sewa.
+model ReturnItem {
+  id                        String   @id @default(cuid())
+  returnRecordId            String   @map("return_record_id")
+  bookingItemId             String   @map("booking_item_id")
+  productId                 String   @map("product_id")
+  quantityReturnedGood      Int      @default(0) @map("quantity_returned_good")
+  quantityPendingInspection Int      @default(0) @map("quantity_pending_inspection")
+  quantityDamagedRepairable Int      @default(0) @map("quantity_damaged_repairable")
+  quantityDamagedUnusable   Int      @default(0) @map("quantity_damaged_unusable")
+  quantityLost              Int      @default(0) @map("quantity_lost")
+  conditionNotes            String?  @map("condition_notes") @db.Text
+  assessedFeeAmount         BigInt   @default(0) @map("assessed_fee_amount")
+  createdAt                 DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt                 DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  returnRecord ReturnRecord @relation(fields: [returnRecordId], references: [id], onDelete: Cascade)
+  bookingItem  BookingItem  @relation(fields: [bookingItemId], references: [id], onDelete: Restrict)
+  product      Product      @relation(fields: [productId], references: [id], onDelete: Restrict)
+
+  @@index([returnRecordId])
+  @@index([bookingItemId])
+  @@index([productId])
+  @@map("return_items")
+}

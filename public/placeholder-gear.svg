@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 600" role="img" aria-label="Placeholder Foto Produk Cahaya Outdoor">
+  <rect width="800" height="600" fill="#F5F2E9" />
+  <rect x="24" y="24" width="752" height="552" rx="20" fill="none" stroke="#D9C9A8" stroke-width="3" stroke-dasharray="10 8" />
+  <path d="M260 390 L400 200 L540 390 Z" fill="none" stroke="#173D32" stroke-width="10" stroke-linejoin="round" />
+  <path d="M355 390 L400 315 L445 390" fill="none" stroke="#6C8766" stroke-width="8" stroke-linejoin="round" />
+  <text x="400" y="455" text-anchor="middle" font-family="system-ui, sans-serif" font-size="22" font-weight="600" fill="#173D32">[PLACEHOLDER FOTO PRODUK]</text>
+  <text x="400" y="488" text-anchor="middle" font-family="system-ui, sans-serif" font-size="15" fill="#252A27">Menunggu aset fotografi resmi Cahaya Outdoor</text>
+</svg>

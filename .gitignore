@@ -1,0 +1,24 @@
+# Dependencies
+/node_modules
+/.pnp
+.pnp.*
+
+# Next.js
+/.next/
+/out/
+/build/
+next-env.d.ts
+
+# Testing & coverage
+/coverage
+
+# Environment files (never commit secrets)
+.env
+.env.local
+.env.*.local
+
+# Debug & OS
+npm-debug.log*
+.DS_Store
+Thumbs.db
+*.tsbuildinfo
